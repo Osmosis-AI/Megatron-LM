@@ -561,9 +561,21 @@ def _should_compute_dgrad_in_fp32(grad_output: torch.Tensor, weight: torch.Tenso
 
 
 def _linear_dgrad_matmul(grad_output: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # Fold the leading dims into M before the matmul. grad_output here is Megatron's
+    # [seq, micro_batch, k]; handing that 3-D tensor to matmul against a 2-D weight
+    # makes torch broadcast the weight to [seq, k, n] and dispatch bmm with M=micro_batch
+    # (=1), i.e. `seq` batched GEMVs. On the LM head (k = vocab/TP = 124160, n = 2048,
+    # seq = 31488) that measured 3.06 s per call at ~5 TFLOP/s, ~1% of peak, and 49 s of
+    # a 66 s LoRA-vs-full-FT gap. Only LoRA hits it: frozen base weights route the output
+    # layer through LinearWithFrozenWeight, whose backward calls this helper. Flattening
+    # is mathematically identical and mirrors what the forward path already does.
+    shape = grad_output.shape
+    flat = grad_output.reshape(-1, shape[-1]) if grad_output.dim() > 2 else grad_output
     if _should_compute_dgrad_in_fp32(grad_output, weight):
-        return grad_output.float().matmul(weight.float())
-    return grad_output.matmul(weight)
+        out = flat.float().matmul(weight.float())
+    else:
+        out = flat.matmul(weight)
+    return out.view(*shape[:-1], out.shape[-1]) if grad_output.dim() > 2 else out
 
 
 class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
